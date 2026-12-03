@@ -400,7 +400,12 @@ def parse_formula(formula: str) -> Dict[str, int]:
 
 
 def thod_from_formula(formula: str) -> float:
-    """N 按生成 NH3 计; 卤素生成 HX; S 按生成硫酸计。氨的 COD 为 0。"""
+    """理论耗氧量，单位 g O2/g。
+
+    氮生成氨，卤素生成卤化氢，硫生成硫酸。
+    硫酸里的 2 个氢来自分子本身，所以每个硫原子按 1.5 个氧分子计，不是 2 个。
+    钠只计入分子量，不另加耗氧。
+    """
     c = parse_formula(formula)
     a = c.get("C", 0)
     b = c.get("H", 0)
@@ -408,7 +413,7 @@ def thod_from_formula(formula: str) -> float:
     n = c.get("N", 0)
     s = c.get("S", 0)
     x = c.get("Cl", 0) + c.get("F", 0) + c.get("Br", 0) + c.get("I", 0)
-    n_o2 = a + (b - x) / 4.0 - o / 2.0 - 3.0 * n / 4.0 + 2.0 * s
+    n_o2 = a + (b - x - 3.0 * n - 2.0 * s) / 4.0 - o / 2.0 + 2.0 * s
     mw = sum(ATOMIC[k] * v for k, v in c.items() if k in ATOMIC)
     if mw <= 0 or n_o2 <= 1e-12:
         return 0.0

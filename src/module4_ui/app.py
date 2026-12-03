@@ -61,8 +61,14 @@ CATALYST_OPTIONS = _kenh.CATALYST_OPTIONS
 PACKING_OPTIONS = _kenh.PACKING_OPTIONS
 enhance_k = _kenh.enhance_k
 mean_base_k = _kenh.mean_base_k
+from module4_ui import pathway_report as _pathrep
+from module4_ui import reactor_cad as _cad
+_pathrep = importlib.reload(_pathrep)
+_cad = importlib.reload(_cad)
+build_pathway_block = _pathrep.build_pathway_block
+dxf_bytes = _cad.dxf_bytes
 from module4_ui.water_quality import (
-    POLLUTANT_ZH, SOURCE_LABEL, UI_INDUSTRIES, industry_catalog, names_for,
+    POLLUTANT_ZH, UI_INDUSTRIES, industry_catalog, names_for,
     resolve_pollutants,
 )
 
@@ -245,57 +251,112 @@ def mock_rag_search(industry: str, pollutants: List[Dict], total_cod: float) -> 
 
 
 def mock_llm_call(prompt: str, context: Dict) -> str:
-    """按固定公式生成报告。数字全部引用锁定核算, 不另算一套。"""
+    """按固定通俗模板写报告。数字用本次核算结果，不另编一套。"""
     econ = context.get("econ") or estimate_economics(
         context["flow_rate"], context["total_cod"])
     total = float(context["total_cod"])
+    removal = float(context.get("removal_pct") or econ["design_removal"] * 100.0)
+    target = float(context.get("target_pct") or 90.0)
+    def _origin(source: str) -> str:
+        return {
+            "user": "用户输入",
+            "typical_top5": "行业估算",
+            "associated": "差额补全",
+        }.get(source or "", "行业估算")
+
     details = "\n".join(
-        f"| {p['name']} | {p['concentration']:.1f} | {p['thod']:.2f} | "
+        f"| {p['name']} | {p['concentration']:.1f} | {_origin(p.get('source'))} | "
         f"{p['concentration'] * p['thod']:.1f} | "
         f"{(p['concentration'] * p['thod'] / total * 100) if total else 0:.1f}% |"
         for p in context["pollutants"])
-    share_txt = context.get("thod_shares") or "明细 COD 贡献合计 100%"
-    o3_eq = context.get("o3_eq") or f"{econ['o3_kg_per_day']:.1f} kg/d"
-    payback_eq = context.get("payback_eq") or "—"
-    crn_txt = context.get("expected_removal") or ""
-    formula_pct = context.get("formula_pct", 0.0)
-    return f"""> 本报告由平台按**固定公式**核算，下文数字与页面锁定卡一致。
+    meets = context.get("meets_target")
+    if meets is None:
+        meets = removal + 1e-6 >= target
+    gap_pct = target - removal
+    if meets:
+        judge = f"模型预测 COD 去除率 {removal:.1f}%，目标 {target:.0f}%，达到目标。"
+    else:
+        judge = (
+            f"模型预测 COD 去除率 {removal:.1f}%，目标 {target:.0f}%，"
+            f"还差 {gap_pct:.1f} 个百分点，没有达到目标。"
+        )
+    profit_wan = float(econ["annual_profit"]) / 10000.0
+    pb = econ.get("payback_years")
+    if pb is None:
+        payback_txt = (
+            f"设备投资约 {econ['capex_wan']:.1f} 万元，只含塔体和臭氧设备。"
+            "按当前收费 15 元/吨、一年 330 天估算，三项成本已高于收入，设备投资收不回来。"
+            "未计入人工和维护。"
+        )
+    else:
+        payback_txt = (
+            f"设备投资约 {econ['capex_wan']:.1f} 万元，只含塔体（每立方米 1.2 万元）和臭氧设备（每小时每千克 8 万元）。"
+            f"按收费 15 元/吨、一年 330 天估算，每年大约盈余 {profit_wan:.1f} 万元，"
+            f"回收期约 {pb:.1f} 年。未计入人工和维护。"
+        )
+    if not meets:
+        payback_txt = (
+            "这个方案没有达到去除目标。下面的费用只对应现在这个方案，"
+            "不能当成达标以后的成本，也不能和已经达标的方案直接比回收期。"
+            + payback_txt
+        )
+    n_units = int(econ.get("n_units") or 1)
+    d_m = context.get("D_m")
+    h_m = context.get("H_m")
+    if d_m and h_m:
+        size_txt = f"每座直径约 {float(d_m):.2f} m、高约 {float(h_m):.2f} m，"
+    else:
+        size_txt = ""
+    pathway_md = (context.get("pathway_md") or "").strip()
+    return f"""# 催化臭氧氧化处理方案
 
-# 催化臭氧氧化反应器设计与运行成本估算报告
+## 1. 这股水里有什么
 
-## 1. 水质特性与降解难点
+这是 **{context['industry']}** 废水，每天处理 {context['flow_rate']:.0f} 吨，进水 COD 为 {total:.0f} mg/L。
+{context.get('cod_note') or ''}
+下表浓度旁写了来源：用户输入、行业估算或差额补全。单独转发本报告时，请按这一列理解数字从哪来。
 
-本项目属 **{context['industry']}** 行业废水, 处理规模 {context['flow_rate']:.0f} t/d,
-设计 COD **{total:.1f} mg/L**。按下表 ThOD 贡献计占比, {share_txt}。
-
-| 污染物 | 浓度 (mg/L) | ThOD 系数 | COD 贡献 (mg/L) | 占设计 COD |
+| 污染物 | 浓度 (mg/L) | 来源 | 理论耗氧量折算 (mg O₂/L) | 占进水 COD |
 | --- | --- | --- | --- | --- |
 {details}
 
-未在上表出现的物种不计入本次设计。核心难点是芳环开环与矿化。
+这些物质里多含有苯环。臭氧和羟基自由基会先把苯环打开，变成小分子酸，最后再变成二氧化碳和水。越到后面，反应越慢。
 
-## 2. 反应器与操作条件设计
+## 2. 建议做成什么样的塔
 
-- 臭氧投加量按工程投加比 1.5 g O₃/g 被去除 COD（不是分子量比）: {o3_eq}
-- 设计 HRT **{econ['hrt_min']:.2f} min**, 几何容积 **{econ['volume_m3']:.2f} m³**
-- 已选强化: {context.get('catalyst_label', '')} / {context.get('packing_label', '')} / {context.get('bubble_label', '')}。非本设计已选条件（如调节 pH、增设二级臭氧）不改变本报告参数。
+建议用 {n_units} 座相同的塔并列运行，{size_txt}水在塔里大约停留 {econ['hrt_min']:.0f} 分钟。几座塔的总容积约 {econ['volume_m3']:.1f} m³。
 
-## 3. 预期降解效能
+{judge}
 
-达标判断与臭氧用量以 CRN 为准: {crn_txt}。
-串联釜公式仅为对照, 预估 {formula_pct:.1f}%。两套差异来自反应网络与 COD 定义, 不是沟流或短路。
+催化剂用{context.get('catalyst_label', '负载型金属氧化物')}，填料用{context.get('packing_label', '固定床')}，气泡用{context.get('bubble_label', '微米气泡')}。
 
-## 4. 运行成本与投资估算明细
+臭氧按“每去掉 1 克 COD，投加 1.5 克臭氧”来算。
+本次每天大约需要臭氧 {econ['o3_kg_per_day']:.1f} kg，相当于每吨水 {econ['o3_kg_per_m3']:.3f} kg。
 
-| 成本项 | 计算依据 | 单价 | 吨水成本 (元/m³) |
-| --- | --- | --- | --- |
-| 电费 | {econ['kwh_per_m3']:.3f} kWh/m³ | 0.7 元/kWh | {econ['elec_cost']:.3f} |
-| 氧源 (液氧) | 臭氧 {econ['o3_kg_per_m3']:.4f} kg/m³ / 收率 0.10 = {econ['lox_kg_per_m3']:.3f} kg/m³ | 1.0 元/kg | {econ['lox_cost']:.3f} |
-| 催化剂折旧 | {econ['catalyst_ton']:.2f} 吨 / 3 年 / 330 天 | 80000 元/吨 | {econ['catalyst_cost']:.3f} |
-| **合计** | | | **{econ['total_cost']:.3f}** |
+{pathway_md}
 
-设备投资按固定公式: 容积×1.2 万元/m³ + 臭氧 kg/h×8 万元/(kg/h) = {econ['capex_wan']:.1f} 万元。
-静态回收期 = 投资 / 年毛利: {payback_eq}。年毛利 = 15 元/m³ × 年水量 − 年运行成本；年运行 330 天。
+## 5. 已列三项运行成本
+
+下面只算了电费、液氧和催化剂，不含人工、维护和其他开支。电主要花在制造臭氧和泵水上。每吨水大约用电 {econ['kwh_per_m3']:.2f} 度，电价按 0.7 元/度，电费是 {econ['elec_cost']:.2f} 元/吨。
+
+氧气用液氧。发生器里大约有一成能变成臭氧，所以每吨水要液氧 {econ['lox_kg_per_m3']:.2f} kg，按 1 元/kg 计，是 {econ['lox_cost']:.2f} 元/吨。
+
+催化剂一次装填约 {econ['catalyst_ton']:.2f} 吨，按 3 年、每年运行 330 天分摊到每吨水上，约 {econ['catalyst_cost']:.2f} 元。
+
+三项加在一起，每吨水运行费 {econ['total_cost']:.2f} 元。
+
+| 项目 | 怎么算 | 每吨水 (元) |
+| --- | --- | --- |
+| 电费 | {econ['kwh_per_m3']:.2f} 度 × 0.7 元/度 | {econ['elec_cost']:.2f} |
+| 液氧 | {econ['lox_kg_per_m3']:.2f} kg × 1 元/kg | {econ['lox_cost']:.2f} |
+| 催化剂 | {econ['catalyst_ton']:.2f} 吨，3 年分摊 | {econ['catalyst_cost']:.2f} |
+| 合计 | | {econ['total_cost']:.2f} |
+
+设备费按塔的容积和臭氧设备来估：容积 {econ['volume_m3']:.1f} m³ × 1.2 万元/m³，加上每小时臭氧 {econ['o3_kg_h']:.2f} kg × 8 万元，合计约 {econ['capex_wan']:.1f} 万元。
+
+{payback_txt}
+
+{judge}
 """
 
 
@@ -717,8 +778,9 @@ def _add_markdown_table(doc: Document, rows: List[str]) -> None:
             _add_styled_runs(p, row[j] if j < len(row) else "", size_pt=10.5)
 
 
-def markdown_to_docx_bytes(md: str) -> bytes:
-    """把报告 Markdown 转为 .docx 字节。"""
+def markdown_to_docx_bytes(md: str, images: Optional[Dict[str, bytes]] = None) -> bytes:
+    """把报告 Markdown 转为 .docx 字节。[[IMG:name]] 换成 images 里的 PNG。"""
+    images = images or {}
     doc = Document()
     for section in doc.sections:
         section.top_margin = Cm(2.54)
@@ -737,6 +799,13 @@ def markdown_to_docx_bytes(md: str) -> bytes:
         line = raw.rstrip()
         stripped = line.strip()
         if not stripped:
+            i += 1
+            continue
+        img_m = re.match(r"^\[\[IMG:([A-Za-z0-9_-]+)\]\]$", stripped)
+        if img_m:
+            blob = images.get(img_m.group(1))
+            if blob:
+                doc.add_picture(BytesIO(blob), width=Cm(15))
             i += 1
             continue
         if _is_table_row(stripped):
@@ -846,7 +915,7 @@ div[data-testid="stDataFrame"] button { display: none !important; }
 col_title, col_credit = st.columns([2.1, 1.15])
 with col_title:
     st.title("臭氧氧化自动化设计平台")
-    st.markdown("按流量反推结构、查表匹配k值、核算去除率并生成报告")
+    st.markdown("输入水量、进水化学需氧量（COD）和目标去除率，估算反应塔尺寸、出水 COD 和运行费用。")
 with col_credit:
     st.markdown(
         """
@@ -874,12 +943,12 @@ with st.sidebar:
     target_cod = st.number_input(
         "COD 浓度 (mg/L)", min_value=0.0, max_value=100000.0,
         value=500.0, step=10.0, key="target_cod_v3")
-    st.caption("进水 COD。未填明细时按该行业最典型 5 种分摊；填 0 表示未测，仍按典型 5 种设计。示例默认 500 mg/L。")
+    st.caption("填 0 表示进水 COD 还没测，这时按示例值 500 mg/L 估算。")
 
     pollutant_count = st.number_input(
         "特征污染物种类数 N", min_value=0, max_value=25, value=0, step=1,
         key="pollutant_count")
-    st.caption("0 表示不填明细，由系统按典型污染物补全。")
+    st.caption("填 0 表示不单独列出每一种污染物。")
 
     st.divider()
     st.subheader("污染物明细")
@@ -913,7 +982,7 @@ with st.sidebar:
     target_removal_pct = st.number_input(
         "目标 COD 去除率 (%)", min_value=10.0, max_value=99.0,
         value=90.0, step=1.0, key="target_removal_pct")
-    st.caption("用于结构搜索：在 CRN≥该目标的方案中取容积最小。所需 k 只作对照。")
+    st.caption("按这个去除率来选塔的大小。")
 
     st.divider()
     st.subheader("强化技术条件")
@@ -948,29 +1017,28 @@ else:
 flow_m3h = flow_rate / 24.0
 daily_cod_load = total_cod * flow_rate / 1000.0   # kg COD/day
 
-st.subheader("水质当量换算")
-if fill_note:
-    if fill_mode in ("associated", "typical_top5"):
-        st.info(fill_note)
-    elif fill_mode == "overflow":
-        st.error(
-            f"将以明细折算 COD 为准：填写 {float(target_cod):.1f} mg/L，"
-            f"折算后设计 COD {total_cod:.1f} mg/L，日负荷 {daily_cod_load:.1f} kg/d。"
-            f"臭氧和成本按折算后的设计 COD 计算。"
-        )
-    elif fill_mode in ("shortfall", "empty"):
-        st.warning(fill_note)
+st.info(
+    f"当前工况：{industry}，每天 {float(flow_rate):.0f} 吨，"
+    f"进水 COD {float(target_cod):.0f} mg/L，目标去掉 {float(target_removal_pct):.0f}%。"
+    "要修改这些数，请打开左侧「水质工况输入」。手机上点左上角箭头即可打开。"
+)
+if float(target_cod) <= 0 and fill_mode == "typical_top5":
+    st.warning("进水 COD 未测，本次采用示例值 500 mg/L。")
+elif fill_mode == "typical_top5":
+    st.caption("各污染物浓度不是逐项实测，是按该行业常见比例，从进水 COD 分摊得到的。")
+
+st.subheader("水质概况")
+if fill_note and fill_mode == "overflow":
+    st.error(
+        f"你填写的污染物加起来，COD 已经高于 {float(target_cod):.0f} mg/L，"
+        f"后面按 {total_cod:.0f} mg/L 计算。"
+    )
 col1, col2, col3, col4 = st.columns(4)
 col1.metric("设计 COD", f"{total_cod:.1f} mg/L")
 col2.metric("处理水量", f"{flow_rate:.0f} t/d")
 col3.metric("日 COD 负荷", f"{daily_cod_load:.1f} kg/d")
 col4.metric("污染物种类", f"{len(pollutants)} 种")
-st.caption(
-    f"小时流量 = 日水量/24 = {flow_m3h:.2f} m³/h。"
-    f"设计 COD：填写值优先；明细折算超过填写值时以明细为准；"
-    f"COD=0（未测）时按该行业最典型 5 种污染物设计。"
-    f"当前行业：{industry}。"
-)
+st.caption(f"每小时大约处理 {flow_m3h:.1f} m³。当前行业：{industry}。")
 _ens = tuple(str(p.get("en") or "") for p in pollutants if p.get("en"))
 _iid = UI_INDUSTRIES.get(industry, "")
 try:
@@ -984,9 +1052,10 @@ inputs_ok = float(flow_rate) > 0 and total_cod > 0
 _rec_view = None
 _inv_view = None
 _econ_view = None
+_path_view = None
 
 if inputs_ok:
-    with st.spinner("CFD-ML 反向搜索最优结构..."):
+    with st.spinner("正在按水量和去除率选择塔的尺寸..."):
         _rec_view = cached_recommend(
             float(flow_rate), float(_kinfo_view["k1_base"]),
             float(_kinfo_view["k2_base"]), float(total_cod),
@@ -994,7 +1063,7 @@ if inputs_ok:
             float(target_removal_pct) / 100.0, "crn-target-v2")
 if _rec_view:
     if _rec_view.get("fallback"):
-        st.info("未找到 CFD-ML 权重，本页结构与成本按固定公式估算，公式见成本卡与报告附录。")
+        st.info("未找到流场模型权重，塔的尺寸和费用按当前水量与去除要求估算，算法写在报告里。")
     try:
         _sol_now = solve_n_cstr(
             hrt_min=float(_rec_view["hrt_min"]),
@@ -1015,84 +1084,36 @@ if _rec_view:
     if missed:
         gap_v = float(_rec_view.get("vol_gap_m3") or 0.0)
         st.error(
-            f"扩大搜索后仍未达目标：用户目标 {target_removal_pct:.0f}%，"
-            f"网格最高 CRN {best_grid*100:.1f}%，本方案 {crn_pct:.1f}%。"
-            f"还差容积约 {gap_v:.1f} m³（估算所需 HRT "
-            f"{float(_rec_view.get('hrt_needed_min') or 0):.1f} min）。"
-            f"这不是达标设计。"
+            f"按现在能搜到的塔，COD 大约能去掉 {crn_pct:.0f}%，"
+            f"还没有达到你填的 {target_removal_pct:.0f}%。"
+            f"大约还要再增加 {gap_v:.0f} m³ 的容积。"
         )
-    st.subheader("CFD-ML 推荐反应器")
+    st.subheader("推荐的反应塔")
     n_u = int(_rec_view["n_units"])
-    r1, r2, r3, r4 = st.columns(4)
-    r1.metric("塔高 / 直径", f"{_rec_view['H_m']:.2f} / {_rec_view['D_m']:.2f} m")
-    r2.metric("床层", f"{_rec_view['bed_frac']*100:.0f}%")
-    r3.metric("设计 HRT", f"{_rec_view['hrt_min']:.2f} min")
-    r4.metric("CRN 预估去除率", f"{crn_pct:.1f}%")
-    st.caption(
-        f"{'并列 '+str(n_u)+' 座' if n_u > 1 else '单座'}；"
-        f"床层高 {_rec_view['bed_h_m']:.2f} m；N_CFD={_rec_view['n_cstr']:.2f}；"
-        f"压降 {_rec_view['dp_kpa']:.1f} kPa。"
-        f"设计 HRT = 几何容积 {_rec_view['total_geom_vol_m3']:.2f} m³ "
-        f"/ 小时流量 {_rec_view['ql_total_m3h']:.2f} m³/h × 60。"
-        f"CFD-ML 预测 HRT={_rec_view.get('hrt_ml_min', _rec_view['hrt_min']):.2f} min（仅对照，不参与核算）。"
-        f"卡片与公式：HRT 两位小数，压降一位小数。"
-    )
     _crn = _rec_view.get("crn") or {}
-    _tau = _crn.get("tau_per_stage_min")
-    _a = _crn.get("c_a")
-    _b = _crn.get("c_b")
     _cod_out = _crn.get("final_cod")
-    _r_full = _crn.get("final_cod_removal_rate")
-    _n_int = int(_crn.get("n_cstr") if _crn.get("n_cstr") is not None
-                 else round(float(_rec_view["n_cstr"])))
-    st.caption(
-        f"设计 k 为 COD 加权：k1={_kinfo_view['k1_base']:.4f}，"
-        f"k1_eff={_kinfo_view['k1_eff']:.4f}，k2_eff={_kinfo_view['k2_eff']:.4f} 1/min。"
-        f"达标与臭氧用量只认 CRN；所需 k 仅对照。"
+    target_out = float(total_cod) * (1.0 - float(target_removal_pct) / 100.0)
+    out_show = f"{float(_cod_out):.1f}" if _cod_out is not None else "—"
+    reach = "达到目标" if not missed else "没有达到目标"
+    st.markdown(
+        f"建议 {n_u} 座并联，单塔高 {_rec_view['H_m']:.2f} m、直径 {_rec_view['D_m']:.2f} m。"
+        f"目标出水约 {target_out:.1f} mg/L，预测出水约 {out_show} mg/L，"
+        f"去除率 {crn_pct:.1f}%，{reach}。"
     )
-    if _tau is not None and _a is not None and _b is not None and _cod_out is not None:
-        st.caption(
-            f"CRN 公示：{CRN_FORMULA}。"
-            f"代入 k1={float(_crn.get('k1') if _crn.get('k1') is not None else _kinfo_view['k1_eff']):.4f}，"
-            f"k2={float(_crn.get('k2') if _crn.get('k2') is not None else _kinfo_view['k2_eff']):.4f}，"
-            f"HRT={_rec_view['hrt_min']:.2f} min，"
-            f"N=round({_rec_view['n_cstr']:.2f})={_n_int}，"
-            f"τ={float(_tau):.4f} min，"
-            f"COD0={float(_crn.get('initial_cod') if _crn.get('initial_cod') is not None else total_cod):.1f}，"
-            f"A_out={float(_a):.4f}，B_out={float(_b):.4f}，"
-            f"COD_out={float(_cod_out):.4f}，"
-            f"R={float(_r_full if _r_full is not None else _rec_view['cod_removal']):.6f}"
-            f"（卡片 {crn_pct:.1f}% 为四舍五入）。"
-            f"COD= {COD_EQ_A}·A + {COD_EQ_B}·B。"
+    bed_pct = float(_rec_view["bed_frac"]) * 100.0
+    with st.expander("查看计算依据", expanded=False):
+        st.markdown(
+            f"水同时进入这 {n_u} 座塔，不是一座接一座串联。\n\n"
+            f"每座塔下部约 {bed_pct:.0f}% 的高度装填催化剂，床层高 {_rec_view['bed_h_m']:.2f} m。\n\n"
+            f"停留时间约 {_rec_view['hrt_min']:.0f} 分钟："
+            f"总容积 {_rec_view['total_geom_vol_m3']:.1f} m³，"
+            f"除以每小时水量 {_rec_view['ql_total_m3h']:.1f} m³，再乘 60。\n\n"
+            f"气体通过塔内的压降约 {_rec_view['dp_kpa']:.0f} kPa。"
+            f"每座进水约 {_rec_view['Ql_m3h']:.1f} m³/h，"
+            f"{n_u} 座合计进气约 {n_u * float(_rec_view['Qg_m3h']):.0f} m³/h。\n\n"
+            f"上面的出水 COD 是整股废水的预测，和后面每种污染物自己的去除率不是同一个数。"
         )
-    _stages = _crn.get("stage_profile") or []
-    if _stages:
-        with st.expander("CRN 逐级中间值", expanded=False):
-            st.table([{
-                "级": s["stage"],
-                "A": round(float(s["c_a"]), 4),
-                "B": round(float(s["c_b"]), 4),
-                "C": round(float(s["c_c"]), 4),
-            } for s in _stages])
-    st.caption(
-        f"串联釜对照 {TIS_FORMULA} 预估 {formula_pct:.1f}%"
-        f"（同一 k1_eff={_kinfo_view['k1_eff']:.4f} 1/min，HRT={_rec_view['hrt_min']:.2f} min，"
-        f"N={_rec_view['n_cstr']:.2f}）。仅对照，不参与臭氧与达标。"
-    )
-    if missed:
-        st.caption(
-            f"网格最高 CRN {best_grid*100:.1f}% < 目标 {target_removal_pct:.0f}%。"
-            f"下列为网格内去除率最高且容积较小者，不是达标方案。"
-        )
-    else:
-        st.caption(
-            f"已在 CRN≥目标 {target_removal_pct:.0f}% 的方案中取合计容积最小"
-            f"（并列布置，不是串联）。"
-        )
-    st.caption(
-        f"气液比 {_rec_view['glr']:.1f}，单座液量 {_rec_view['Ql_m3h']:.2f} m³/h，"
-        f"合计气量 {n_u * _rec_view['Qg_m3h']:.1f} m³/h。"
-    )
+    _meets_target = not missed
     _econ_view = estimate_economics(
         float(flow_rate), float(total_cod),
         design_removal=float(_rec_view["cod_removal"]),
@@ -1102,109 +1123,87 @@ if _rec_view:
         n_units=n_u,
         qg_unit_m3h=float(_rec_view["Qg_m3h"]),
     )
+    try:
+        _path_view = build_pathway_block(pollutants, _rec_view, _kinfo_view)
+    except Exception as path_err:
+        logger.exception("降解路径图生成失败")
+        st.error(f"降解路径图没有画出来：{path_err}")
+        _path_view = None
+    if _path_view and _path_view.get("network"):
+        st.subheader("降解路径")
+        st.caption(
+            "这几种污染物画在同一张图上。箭头上的数表示这一步反应的快慢，单位是 1/min。"
+            "几条箭头指向同一种物质，表示它们会生成相同的中间产物。"
+        )
+        st.image(_path_view["network"], caption="污染物降解路径图")
+        zoom_l, table_l = st.columns(2)
+        with zoom_l:
+            with st.expander("放大查看", expanded=False):
+                st.image(_path_view["network"], caption="污染物降解路径图")
+        with table_l:
+            with st.expander("查看数据表", expanded=False):
+                st.table(_path_view.get("edge_rows") or [])
+    if _path_view and _path_view.get("png"):
+        st.subheader("浓度沿塔高怎么变")
+        st.caption(
+            "横轴是塔的高度，纵轴是这种污染物还剩下的浓度。"
+            "下表是每种污染物本身的预测出水，不是整股废水的 COD。"
+        )
+        st.image(_path_view["png"], caption="沿塔高的污染物浓度变化图")
+        zoom_h, table_h = st.columns(2)
+        with zoom_h:
+            with st.expander("放大查看", expanded=False):
+                st.image(_path_view["png"], caption="沿塔高的污染物浓度变化图")
+        with table_h:
+            with st.expander("查看数据表", expanded=False):
+                st.table(_path_view.get("conc_rows") or [])
 
 if inputs_ok and _rec_view:
-    with st.spinner("按目标去除率反推所需 k..."):
-        _inv_view = cached_inverse_k(
-            float(flow_rate), float(total_cod),
-            float(target_removal_pct) / 100.0, _iid, _ens,
-            float(_kinfo_view["k_scale"]),
-            float(_rec_view["hrt_min"]), float(_rec_view["n_cstr"]))
-if _inv_view:
-    st.subheader("反向搜索所需 k")
-    hydro = _inv_view["hydro"]
-    sel = _inv_view["selected"]
-    sel_k1 = sel.get("k1")
-    k1v, k2v, k3v, k4v = st.columns(4)
-    k1v.metric("设计 HRT / N", f"{hydro['hrt_min']:.2f} min")
-    k2v.metric("所需 k1 (1/min)", f"{_inv_view['k1_required']:.4f}")
-    k3v.metric("所需 k1_eff (1/min)", f"{_inv_view['k1_eff_required']:.4f}")
-    if sel_k1 is not None:
-        k4v.metric("所选污染物 k1 (1/min)", f"{sel_k1:.4f}")
-    else:
-        k4v.metric("所选污染物 k1 (1/min)", "未命中")
-    st.caption(
-        f"对照用（未用于定容积和臭氧）。公式 {_inv_view.get('formula', TIS_FORMULA)}。"
-        f"HRT={hydro['hrt_min']:.2f} min，N={hydro['n_cstr']:.2f}，"
-        f"目标 {target_removal_pct:.0f}% → 所需 k1={_inv_view['k1_required']:.4f} 1/min"
-        f"（k2=0.375×k1={_inv_view['k2_required']:.4f} 1/min）。"
-    )
-    if sel.get("pollutant"):
-        st.caption(
-            f"匹配结果（对照，不参与预估）：{_pollutant_zh(sel['pollutant'])} "
-            f"表中 k1={sel_k1:.4f} 1/min。"
-            f"匹配规则：本次设计污染物 → 同行业 → |k−所需 k| 最小。"
-        )
-        st.caption(
-            f"页眉/CRN/串联釜用设计加权 k1_eff={_kinfo_view['k1_eff']:.4f} 1/min。"
-            f"技术倍率 {_kinfo_view['formula']}。"
-        )
-    if sel.get("achieved_removal") is not None:
-        st.caption(
-            f"所选 k 代入串联釜公式预估去除率 "
-            f"{sel['achieved_removal']*100:.1f}%（目标 {target_removal_pct:.0f}%）。"
-        )
-    if not _inv_view.get("reachable"):
-        st.warning("当前设计 HRT 不足以达到目标去除率。")
-    match_rows = []
-    for m in _inv_view.get("matches") or []:
-        mark = "是" if sel.get("pollutant") == m["pollutant"] else ""
-        match_rows.append({
-            "选中": mark,
-            "行业": m["industry_zh"],
-            "污染物": _pollutant_zh(m["pollutant"]),
-            "k1 (1/min)": round(m["k1"], 5),
-            "k2 (1/min)": round(m["k2"], 5),
-            "相对误差": f"{m['rel_err']*100:.1f}%",
-            "k/所需": f"{m['k_ratio']:.2f}",
-        })
-    if match_rows:
-        st.caption("仅列出本次设计污染物（同行业）。第一行即选中项。")
-        st.dataframe(
-            match_rows, width="stretch", hide_index=True,
-            column_config={
-                "k1 (1/min)": st.column_config.NumberColumn("k1 (1/min)", format="%.5f"),
-                "k2 (1/min)": st.column_config.NumberColumn("k2 (1/min)", format="%.5f"),
-            })
+    _inv_view = cached_inverse_k(
+        float(flow_rate), float(total_cod),
+        float(target_removal_pct) / 100.0, _iid, _ens,
+        float(_kinfo_view["k_scale"]),
+        float(_rec_view["hrt_min"]), float(_rec_view["n_cstr"]))
+if _inv_view and not _inv_view.get("reachable"):
+    st.warning("按现在的停留时间，还不容易达到你填的去除率。")
 
 _cmp = metrics_table()
 if not _cmp.empty:
-    with st.expander("CFD-ML 模型对比（测试集）", expanded=False):
-        st.caption("150 组 80/20 划分，5 折网格搜索。每项目标取测试集决定系数(R²)最高者用于预测。")
+    with st.expander("候选模型比较（留出集参与选型）", expanded=False):
+        st.caption(
+            "这些模型用留出的一部分数据来比较，并选用了分数最高的一个。"
+            "同一批数据既参与挑选又用来报成绩，换到新的工况时，表现可能没有这里看起来那么好。"
+        )
         st.dataframe(_cmp, width="stretch", hide_index=True)
 
-with st.expander("理论需氧量(ThOD)换算明细", expanded=True):
+with st.expander("各污染物浓度", expanded=True):
     st.table([{
         "污染物": p["name"],
         "浓度 (mg/L)": round(p["concentration"], 2),
-        "ThOD 系数": p["thod"],
-        "COD 贡献 (mg/L)": round(p["concentration"] * p["thod"], 2),
-        "占比": f"{(p['concentration'] * p['thod'] / total_cod * 100) if total_cod else 0:.1f}%",
-        "来源": SOURCE_LABEL.get(p.get("source", ""), p.get("source", "")),
+        "理论耗氧量折算 (mg O₂/L)": round(p["concentration"] * p["thod"], 2),
+        "占 COD": f"{(p['concentration'] * p['thod'] / total_cod * 100) if total_cod else 0:.1f}%",
+        "来源": {"user": "用户输入", "typical_top5": "行业估算", "associated": "差额补全"}.get(
+            p.get("source", ""), "行业估算"),
     } for p in pollutants])
 
 if _econ_view:
-    st.subheader("运行成本（锁定计算器）")
+    st.subheader("已列三项运行成本")
     e1, e2, e3, e4 = st.columns(4)
-    e1.metric("CRN 预估去除率", f"{_econ_view['design_removal']*100:.1f}%")
-    e2.metric("臭氧需求量", f"{_econ_view['o3_kg_per_day']:.1f} kg/d")
-    e3.metric("几何容积", f"{_econ_view['volume_m3']:.2f} m³")
-    e4.metric("吨水运行成本", f"{_econ_view['total_cost']:.2f} 元/m³")
-    st.caption(
-        f"臭氧（卡片 {_econ_view['design_removal']*100:.1f}% 为四舍五入，"
-        f"公式用未修约值）= {o3_equation_text(_econ_view, total_cod)}。"
-        f"1.5 为工程投加比 g O₃/g 被去除 COD，不是分子量比。"
-        f"液氧 = 臭氧 {_econ_view['o3_kg_per_m3']:.4f} kg/m³ / 收率 0.10 "
-        f"= {_econ_view['lox_kg_per_m3']:.3f} kg/m³ × 1.0 元/kg "
-        f"= {_econ_view['lox_cost']:.3f} 元/m³。"
-        f"分项：电费 {_econ_view['elec_cost']:.3f} + 氧源 {_econ_view['lox_cost']:.3f} "
-        f"+ 催化剂 {_econ_view['catalyst_cost']:.3f} = {_econ_view['total_cost']:.3f} 元/m³。"
-        f"HRT {_econ_view['hrt_min']:.2f} min。"
-        f"投资 = 容积×{REACTOR_WAN_PER_M3:.1f} 万元/m³ + "
-        f"臭氧 kg/h×{O3_WAN_PER_KG_H:.1f} 万元/(kg/h) "
-        f"= {_econ_view['capex_wan']:.1f} 万元。"
-        f"版本 {CALC_VERSION}。"
-    )
+    e1.metric("电费", f"{_econ_view['elec_cost']:.2f} 元/吨")
+    e2.metric("液氧", f"{_econ_view['lox_cost']:.2f} 元/吨")
+    e3.metric("催化剂", f"{_econ_view['catalyst_cost']:.2f} 元/吨")
+    e4.metric("三项合计", f"{_econ_view['total_cost']:.2f} 元/吨")
+    pb = _econ_view.get("payback_years")
+    if pb is None:
+        pay_line = "按当前收费 15 元/吨，三项成本已高于收入。按一年 330 天估算，设备投资收不回来。"
+    else:
+        pay_line = (
+            f"设备投资约 {_econ_view['capex_wan']:.1f} 万元，只含塔体和臭氧设备。"
+            f"按收费 15 元/吨、一年 330 天估算，回收期约 {pb:.1f} 年。"
+        )
+    if not _meets_target:
+        pay_line = "这个方案没有达到去除目标，费用不能和已经达标的方案直接比较。" + pay_line
+    st.caption("只包括电费、液氧和催化剂，不含人工和维护。" + pay_line)
 
 st.divider()
 st.subheader("设计与运行成本估算报告")
@@ -1214,7 +1213,7 @@ with left:
         "生成设计与运行成本估算报告", type="primary",
         width="stretch", disabled=not inputs_ok)
 with right:
-    st.caption("按固定公式生成报告，附录写明每项怎么算。")
+    st.caption("报告说明水质、降解路径、浓度变化和费用。")
 
 if not inputs_ok:
     st.info("请填写大于 0 的处理水量和 COD（或污染物浓度）后生成报告。")
@@ -1249,33 +1248,101 @@ if generate and inputs_ok and _rec_view and _econ_view:
             "o3_eq": o3_eq,
             "payback_eq": pb_eq,
             "formula_pct": formula_pct,
+            "removal_pct": crn_pct,
+            "target_pct": float(target_removal_pct),
+            "meets_target": bool(_meets_target),
+            "outlet_cod": float(_cod_out) if _cod_out is not None else None,
+            "D_m": float(rec["D_m"]),
+            "H_m": float(rec["H_m"]),
+            "cod_note": (
+                "进水 COD 未测，本次采用示例值 500 mg/L。"
+                if float(target_cod) <= 0 else
+                "各污染物浓度不是逐项实测，是按该行业常见比例从进水 COD 分摊得到的。"
+                if fill_mode == "typical_top5" else
+                "表里有的浓度是填写的，不够的部分按该行业常见污染物补上。"
+                if fill_mode == "associated" else ""
+            ),
         }
-        with st.status("正在按固定公式生成报告...", expanded=False) as status_box:
+        with st.status("正在生成报告...", expanded=False) as status_box:
+            pathway = _path_view or build_pathway_block(pollutants, rec, kinfo)
+            context["pathway_md"] = pathway["md"]
             report_md = sanitize_report(mock_llm_call("", context))
-            report_md = report_md.rstrip() + "\n" + build_locked_appendix(
-                econ, rec, kinfo, float(target_removal_pct), formula_pct,
-                crn_pct, total_cod, thod_shares)
-            docx = markdown_to_docx_bytes(report_md)
+            images = {
+                "height": pathway.get("png") or b"",
+                "network": pathway.get("network") or b"",
+            }
+            docx = markdown_to_docx_bytes(report_md, images)
             status_box.update(label="报告生成完成", state="complete")
         st.session_state["saved_report"] = {
             "md": report_md,
             "docx": docx,
+            "png": images["height"],
+            "network": images["network"],
             "name": f"ozonation_report_{industry}_{int(flow_rate)}tpd.docx",
             "econ": econ,
+            "geom": {
+                "D_m": float(rec["D_m"]),
+                "H_m": float(rec["H_m"]),
+                "bed_frac": float(rec.get("bed_frac") or 0.0),
+                "n_units": int(rec.get("n_units") or 1),
+                "liquid_m3h": float(rec.get("Ql_m3h") or 0.0),
+                "gas_m3h": float(rec.get("Qg_m3h") or 0.0),
+            },
         }
     except Exception as err:
         logger.exception("生成报告失败")
         st.error(f"生成报告失败：{err}")
 
+def _show_report(md: str, images: Dict[str, bytes]) -> None:
+    pieces = re.split(r"\[\[IMG:([A-Za-z0-9_-]+)\]\]", md)
+    captions = {"network": "污染物降解路径", "height": "沿塔高的浓度变化"}
+    for i, piece in enumerate(pieces):
+        if i % 2 == 0:
+            if piece.strip():
+                st.markdown(piece)
+        else:
+            blob = images.get(piece) or b""
+            if blob:
+                st.image(blob, caption=captions.get(piece, ""))
+
+
 saved = st.session_state.get("saved_report")
 if saved:
-    st.caption("数字以附录锁定核算为准。再次点击生成成功后才会覆盖上一份。")
-    st.markdown(saved["md"])
+    st.caption("再次点击生成并且成功后，才会换成新的一份。")
+    _show_report(saved["md"], {
+        "height": saved.get("png") or b"",
+        "network": saved.get("network") or b"",
+    })
     st.download_button(
         "下载报告 (Word)", data=saved["docx"],
         file_name=saved["name"],
         mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         key="dl_report_main")
+    geom = saved.get("geom") or {}
+    if geom:
+        st.divider()
+        need_cad = st.radio(
+            "是否需要该反应器的 CAD 图纸？",
+            ["暂不需要", "需要"],
+            horizontal=True,
+            key="need_cad_v1",
+        )
+        st.caption(
+            f"图纸画出并列 {geom['n_units']} 座的布置，并给出一座典型塔的主视图。"
+            f"单座直径 {geom['D_m']:.2f} m，高度 {geom['H_m']:.2f} m。"
+        )
+        if need_cad == "需要":
+            dxf_name = f"reactor_{int(geom['n_units'])}x_D{geom['D_m']:.2f}_H{geom['H_m']:.2f}.dxf"
+            st.download_button(
+                "下载 CAD 图纸 (DXF)",
+                data=dxf_bytes(
+                    geom["D_m"], geom["H_m"], geom["bed_frac"],
+                    geom.get("liquid_m3h") or 0.0,
+                    geom.get("gas_m3h") or 0.0,
+                    int(geom.get("n_units") or 1)),
+                file_name=dxf_name,
+                mime="application/dxf",
+                key="dl_dxf")
 
 st.markdown(
     '<div style="text-align:center;color:#64748b;font-size:0.85rem;padding:1.2rem 0 0.4rem;">'

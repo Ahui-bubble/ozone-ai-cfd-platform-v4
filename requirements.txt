@@ -25,6 +25,8 @@ requests>=2.31
 pymupdf>=1.24
 pdfplumber>=0.11
 matplotlib>=3.8
+rdkit>=2024.3
+Pillow>=10.0
 
 # ---- Ansys 自动化 (可选, 仅真实 CFD 计算时需要, 需本地安装 Ansys 2025R2) ----
 # ansys-fluent-core>=0.22
